@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import xml.etree.ElementTree as ET
 from typing import Dict, List, Optional
 
@@ -54,6 +55,24 @@ def _to_float(text: str) -> Optional[float]:
         return float(text.strip())
     except ValueError:
         return None
+
+
+def _observed_tags(items: List[ET.Element], limit: int = 5) -> List[str]:
+    """실제 응답에 들어 있던 태그명(순서 유지). 필드 매핑 불일치 진단용."""
+    tags: List[str] = []
+    for item in items[:limit]:
+        for child in item:
+            if child.tag not in tags:
+                tags.append(child.tag)
+    return tags
+
+
+def _deal_date(row: Dict[str, str]) -> str:
+    """'2026-07-03' 형태로. 숫자가 아니면 빈 문자열(크래시 금지)."""
+    year, month, day = _to_int(row["year"]), _to_int(row["month"]), _to_int(row["day"])
+    if year is None or month is None or day is None:
+        return ""
+    return f"{year:04d}-{month:02d}-{day:02d}"
 
 
 # --------------------------------------------------------------------------
@@ -130,15 +149,21 @@ def fetch_apt_trades(cfg: Config, lawd_cd: str, deal_ymd: str) -> List[dict]:
             f"  응답 일부: {raw[:200]}"
         )
 
+    items = list(root.iter("item"))
     rows: List[dict] = []
-    for item in root.iter("item"):
+    cancelled = 0
+    no_amount = 0
+
+    for item in items:
         row = {key: _pick(item, names) for key, names in _TRADE_FIELDS.items()}
         # 계약 해제 건은 제외
         if row["cancel_type"].strip() in ("O", "o"):
+            cancelled += 1
             continue
 
         amount = _to_int(row["deal_amount"])
         if amount is None:
+            no_amount += 1
             continue
 
         area = _to_float(row["area"])
@@ -152,10 +177,33 @@ def fetch_apt_trades(cfg: Config, lawd_cd: str, deal_ymd: str) -> List[dict]:
                 "층": _to_int(row["floor"]),
                 "건축년도": _to_int(row["build_year"]),
                 "거래금액_만원": amount,
-                "거래일": f"{row['year']}-{int(row['month'] or 0):02d}-{int(row['day'] or 0):02d}",
+                "거래일": _deal_date(row),
                 "지역코드": row["sgg_code"] or lawd_cd,
             }
         )
+
+    # 거래건은 있는데 금액을 하나도 못 읽었다 = API 필드명이 코드 매핑과 다르다.
+    # 그냥 0건을 돌려주면 사용자는 '매물이 없다'고 오해한다(CLAUDE.md 5-1과 같은 실패 모드).
+    if items and not rows and no_amount:
+        raise ApiError(
+            f"실거래 응답에서 거래금액을 하나도 읽지 못했습니다 (item {len(items)}건, "
+            f"해제 {cancelled}건).\n"
+            "  API 필드명이 코드의 매핑과 다를 가능성이 높습니다.\n"
+            f"  응답에 실제로 있는 태그: {', '.join(_observed_tags(items)) or '(없음)'}\n"
+            f"  코드가 찾는 태그: {', '.join(_TRADE_FIELDS['deal_amount'])}\n"
+            "  → sources.py 의 _TRADE_FIELDS 를 실제 응답에 맞게 고치세요."
+        )
+
+    # 금액은 읽혔는데 단지명이 전부 비었다면 일부 매핑만 어긋난 것 → 실행은 계속하되 경고.
+    if rows and not any(r["단지명"] for r in rows):
+        print(
+            "  ! 경고: 단지명을 하나도 읽지 못했습니다. "
+            f"응답 태그: {', '.join(_observed_tags(items))}\n"
+            f"    코드가 찾는 태그: {', '.join(_TRADE_FIELDS['apt_name'])} "
+            "(sources._TRADE_FIELDS 확인 필요)",
+            file=sys.stderr,
+        )
+
     return rows
 
 
@@ -199,6 +247,25 @@ def _fetch_applyhome(cfg: Config, endpoint: str, conditions: Dict[str, str],
     return collected[:max_rows]
 
 
+def _check_applyhome_fields(rows: List[dict], required: str, label: str) -> None:
+    """행은 왔는데 우리가 아는 키가 하나도 없으면 필드명이 바뀐 것이다.
+
+    조용히 빈 값으로 채운 표를 보여주면 사용자가 '공고가 없다'고 오해한다.
+    """
+    if not rows or any(r.get(required) for r in rows):
+        return
+    observed: List[str] = []
+    for row in rows[:3]:
+        for key in row:
+            if key not in observed:
+                observed.append(key)
+    raise ApiError(
+        f"{label} 응답에서 '{required}' 값을 찾지 못했습니다 ({len(rows)}건 수신).\n"
+        f"  응답에 실제로 있는 키: {', '.join(observed[:25]) or '(없음)'}\n"
+        f"  → sources.py 의 {label} 필드 매핑을 실제 응답에 맞게 고치세요."
+    )
+
+
 def fetch_apt_offerings(cfg: Config, since: str, area: Optional[str] = None,
                         max_rows: int = 500) -> List[dict]:
     """APT 분양 공고 (일반 청약). since는 모집공고일 YYYYMMDD 이상."""
@@ -207,6 +274,7 @@ def fetch_apt_offerings(cfg: Config, since: str, area: Optional[str] = None,
         conditions["cond[SUBSCRPT_AREA_CODE_NM::EQ]"] = area
 
     rows = _fetch_applyhome(cfg, "getAPTLttotPblancDetail", conditions, max_rows)
+    _check_applyhome_fields(rows, "HOUSE_NM", "청약 분양공고")
     return [
         {
             "구분": "일반분양",
@@ -234,6 +302,7 @@ def fetch_remainder_offerings(cfg: Config, since: str, area: Optional[str] = Non
         conditions["cond[SUBSCRPT_AREA_CODE_NM::EQ]"] = area
 
     rows = _fetch_applyhome(cfg, "getRemndrLttotPblancDetail", conditions, max_rows)
+    _check_applyhome_fields(rows, "HOUSE_NM", "무순위/잔여세대 공고")
     return [
         {
             "구분": "무순위/잔여세대",

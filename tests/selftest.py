@@ -36,4 +36,47 @@ print("지역 해석:", common.resolve_regions(["강남구", "11710", "성남시
 print("최근 3개월:", common.recent_months(3))
 print("금액 표기:", main.won(103500), "/", main.won(100000))
 assert main.won(100000) == "10억"
+
+# --- 필드 매핑 불일치를 조용히 넘기지 않는지 (CLAUDE.md 5-6) ---
+from common import ApiError
+
+MISMATCH = """<response><header><resultCode>00</resultCode></header><body><items>
+<item><apartmentName>미래아파트</apartmentName><tradeAmount>103,500</tradeAmount>
+<exclusiveArea>84.97</exclusiveArea><contractYear>2026</contractYear></item>
+</items></body></response>"""
+sources.http_get = lambda *a, **k: MISMATCH
+try:
+    sources.fetch_apt_trades(cfg, "11680", "202607")
+    raise AssertionError("필드명이 달라도 0건만 반환했다 - 침묵 실패 방지가 깨졌다")
+except ApiError as exc:
+    assert "apartmentName" in str(exc), exc   # 실제 태그를 알려줘야 고칠 수 있다
+    print("필드 불일치 감지 OK")
+
+# 해제건뿐인 정상 응답은 오류가 아니라 0건이어야 한다
+ONLY_CANCELLED = """<response><header><resultCode>00</resultCode></header><body><items>
+<item><aptNm>A</aptNm><dealAmount>103,500</dealAmount><cdealType>O</cdealType></item>
+</items></body></response>"""
+sources.http_get = lambda *a, **k: ONLY_CANCELLED
+assert sources.fetch_apt_trades(cfg, "11680", "202607") == []
+print("해제건만 있는 응답 -> 정상 0건 OK")
+
+# 날짜 필드가 비정상이어도 크래시하지 않아야 한다
+BAD_DATE = """<response><header><resultCode>00</resultCode></header><body><items>
+<item><aptNm>A</aptNm><dealAmount>103,500</dealAmount><excluUseAr>84.9</excluUseAr>
+<dealYear>2026</dealYear><dealMonth>-</dealMonth><dealDay>3</dealDay></item>
+</items></body></response>"""
+sources.http_get = lambda *a, **k: BAD_DATE
+bad = sources.fetch_apt_trades(cfg, "11680", "202607")
+assert len(bad) == 1 and bad[0]["거래일"] == "", bad
+print("비정상 날짜 -> 크래시 없이 통과 OK")
+
+# 청약홈 JSON 도 같은 보호가 걸려 있어야 한다
+sources._fetch_applyhome = lambda *a, **k: [{"HOUSING_NAME": "미래자이"}]
+try:
+    sources.fetch_apt_offerings(cfg, "20260101")
+    raise AssertionError("청약 필드명이 달라도 조용히 통과했다")
+except ApiError as exc:
+    assert "HOUSING_NAME" in str(exc), exc
+    print("청약 필드 불일치 감지 OK")
+
 print("\n전체 자체검증 통과")
